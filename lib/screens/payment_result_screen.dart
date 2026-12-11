@@ -13,6 +13,7 @@ class PaymentResultScreen extends StatefulWidget {
   final List<OrderItem> items;
   final String buyerName;
   final String address;
+  final String? couponCode;
 
   const PaymentResultScreen({
     super.key,
@@ -20,6 +21,7 @@ class PaymentResultScreen extends StatefulWidget {
     required this.items,
     required this.buyerName,
     required this.address,
+    this.couponCode,
   });
 
   @override
@@ -62,6 +64,10 @@ class _PaymentResultScreenState extends State<PaymentResultScreen> {
           address: widget.address,
           items: widget.items,
         ));
+      }
+      final coupon = widget.couponCode;
+      if (coupon != null && coupon.isNotEmpty) {
+        await CouponService().redeem(code: coupon, orderNo: result.orderNo);
       }
       if (mounted) context.read<CartProvider>().clear();
     }

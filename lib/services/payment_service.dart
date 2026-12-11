@@ -72,6 +72,7 @@ class PaymentService {
     required List<PaymentItem> items,
     required PaymentBuyer buyer,
     int installment = 1,
+    String? couponCode,
   }) async {
     try {
       final response = await _client.functions.invoke('iyzico-init', body: {
@@ -79,6 +80,8 @@ class PaymentService {
         'buyer': buyer.toJson(),
         'installment': installment,
         'siteUrl': AppConfig.siteUrl,
+        if (couponCode != null) 'couponCode': couponCode,
+        'channel': 'mobile',
       });
       final data = response.data;
       if (data is Map && data['ok'] == true) {
@@ -124,3 +127,60 @@ class PaymentService {
     }
   }
 }
+
+/// İndirim kodu kontrol sonucu (Supabase "check_coupon" fonksiyonu).
+class CouponResult {
+  final bool ok;
+  final String code;
+  final double discount;
+  final bool freeShipping;
+  final String label;
+  final String message;
+  const CouponResult({
+    required this.ok,
+    this.code = '',
+    this.discount = 0,
+    this.freeShipping = false,
+    this.label = '',
+    this.message = '',
+  });
+}
+
+class CouponService {
+  SupabaseClient get _client => Supabase.instance.client;
+
+  Future<CouponResult> check({required String code, required double subtotal, required int quantity}) async {
+    try {
+      final data = await _client.rpc('check_coupon', params: {
+        'p_code': code.trim(),
+        'p_subtotal': subtotal,
+        'p_quantity': quantity,
+      });
+      if (data is! Map) return const CouponResult(ok: false, message: 'Kupon doğrulanamadı.');
+      return CouponResult(
+        ok: data['ok'] == true,
+        code: '${data['code'] ?? code.trim().toUpperCase()}',
+        discount: (data['discount'] as num?)?.toDouble() ?? 0,
+        freeShipping: data['freeShipping'] == true,
+        label: '${data['label'] ?? ''}',
+        message: '${data['message'] ?? ''}',
+      );
+    } on PostgrestException catch (e) {
+      // Fonksiyon henüz kurulmadıysa
+      if (e.code == 'PGRST202' || e.message.contains('check_coupon')) {
+        return const CouponResult(ok: false, message: 'İndirim kodu sistemi şu an kullanılamıyor.');
+      }
+      return const CouponResult(ok: false, message: 'Kupon doğrulanamadı. Lütfen tekrar deneyin.');
+    } catch (_) {
+      return const CouponResult(ok: false, message: 'Bağlantı hatası. İnternetinizi kontrol edin.');
+    }
+  }
+
+  /// Ödeme başarılı olunca kuponu kullanıldı olarak işaretler (aynı sipariş iki kez sayılmaz).
+  Future<void> redeem({required String code, required String orderNo}) async {
+    try {
+      await _client.rpc('redeem_coupon', params: {'p_code': code, 'p_order_no': orderNo});
+    } catch (_) {}
+  }
+}
+

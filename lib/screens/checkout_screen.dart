@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -33,6 +35,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   bool _accepted = false;
   bool _saveAddress = true;
   bool _processing = false;
+  final _couponCtrl = TextEditingController();
+  CouponResult? _coupon;
+  double _couponSubtotal = 0;
+  int _couponQuantity = 0;
+  bool _couponBusy = false;
+  String? _couponError;
   bool _prefilled = false;
 
   @override
@@ -68,10 +76,90 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
   @override
   void dispose() {
-    for (final c in [_name, _phone, _email, _district, _address]) {
+    for (final c in [_name, _phone, _email, _district, _address, _couponCtrl]) {
       c.dispose();
     }
     super.dispose();
+  }
+
+  /// Uygulanan kupon sepet değişmediği sürece geçerlidir.
+  CouponResult? _activeCoupon(CartSummary summary) {
+    final c = _coupon;
+    if (c == null || !c.ok) return null;
+    if ((_couponSubtotal - summary.subtotal).abs() > 0.009 || _couponQuantity != summary.count) return null;
+    return c;
+  }
+
+  /// İndirim, ödenecek tutar en az 1 ₺ kalacak şekilde sınırlanır (iyzico 0 ₺ ödeme almaz).
+  double _discount(CartSummary s) {
+    final c = _activeCoupon(s);
+    if (c == null) return 0;
+    return math.max(0.0, math.min(c.discount, s.subtotal - 1));
+  }
+
+  double _shipping(CartSummary s) => _activeCoupon(s)?.freeShipping == true ? 0 : s.shipping;
+
+  double _total(CartSummary s) => s.subtotal - _discount(s) + _shipping(s);
+
+  Future<void> _applyCoupon(CartSummary summary) async {
+    final code = _couponCtrl.text.trim();
+    if (code.isEmpty) {
+      setState(() => _couponError = 'Kupon kodu girin.');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _couponBusy = true;
+      _couponError = null;
+    });
+    final result = await CouponService().check(code: code, subtotal: summary.subtotal, quantity: summary.count);
+    if (!mounted) return;
+    setState(() {
+      _couponBusy = false;
+      if (result.ok) {
+        _coupon = result;
+        _couponSubtotal = summary.subtotal;
+        _couponQuantity = summary.count;
+      } else {
+        _coupon = null;
+        _couponError = result.message.isEmpty ? 'Kupon kodu geçersiz.' : result.message;
+      }
+    });
+  }
+
+  void _removeCoupon() => setState(() {
+        _coupon = null;
+        _couponError = null;
+        _couponCtrl.clear();
+      });
+
+  /// İndirim, ürün satırlarına tutarlarıyla orantılı dağıtılır; kuruş farkı son satıra eklenir.
+  List<PaymentItem> _paymentItems(CartSummary summary) {
+    String nameOf(CartEntry e) =>
+        e.line.variantLabel.isEmpty ? e.product.name : '${e.product.name} (${e.line.variantLabel})';
+    final discount = _discount(summary);
+    final items = <PaymentItem>[];
+    if (discount <= 0) {
+      for (final e in summary.entries) {
+        items.add(PaymentItem(id: e.product.id, name: nameOf(e), price: e.unitPrice, quantity: e.line.quantity));
+      }
+    } else {
+      final target = ((summary.subtotal - discount) * 100).round();
+      var allocated = 0;
+      for (var i = 0; i < summary.entries.length; i++) {
+        final e = summary.entries[i];
+        final last = i == summary.entries.length - 1;
+        final cents = last ? target - allocated : (e.lineTotal * 100 * (summary.subtotal - discount) / summary.subtotal).round();
+        allocated += cents;
+        final label = e.line.quantity > 1 ? '${e.line.quantity} x ${nameOf(e)}' : nameOf(e);
+        items.add(PaymentItem(id: e.product.id, name: label, price: cents / 100, quantity: 1));
+      }
+    }
+    final shipping = _shipping(summary);
+    if (shipping > 0) {
+      items.add(PaymentItem(id: 'SHIPPING', name: 'Kargo ücreti', price: shipping, quantity: 1));
+    }
+    return items;
   }
 
   Future<void> _submit(CartSummary summary) async {
@@ -86,17 +174,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     }
     final auth = context.read<AuthProvider>();
 
-    final items = summary.entries
-        .map((e) => PaymentItem(
-              id: e.product.id,
-              name: e.line.variantLabel.isEmpty ? e.product.name : '${e.product.name} (${e.line.variantLabel})',
-              price: e.unitPrice,
-              quantity: e.line.quantity,
-            ))
-        .toList();
-    if (summary.shipping > 0) {
-      items.add(PaymentItem(id: 'SHIPPING', name: 'Kargo ücreti', price: summary.shipping, quantity: 1));
-    }
+    final items = _paymentItems(summary);
+    final coupon = _activeCoupon(summary);
 
     final email = auth.isLoggedIn
         ? auth.email
@@ -126,6 +205,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         address: fullAddress,
         city: _city!,
       ),
+      couponCode: coupon?.code,
     );
     if (!mounted) return;
     setState(() => _processing = false);
@@ -152,6 +232,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         items: snapshot,
         buyerName: _name.text.trim(),
         address: '$fullAddress, $_city',
+        couponCode: coupon?.code,
       ),
     ));
     // Sepet, ödeme başarıyla doğrulandığında sonuç ekranında temizlenir.
@@ -298,6 +379,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                       title: const Text('Bu adresi hesabıma kaydet'),
                     ),
                   const SizedBox(height: 16),
+                  const Text('İndirim kodu', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                  const SizedBox(height: 10),
+                  _couponSection(summary),
+                  const SizedBox(height: 16),
                   const Text('Sipariş özeti', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
                   const SizedBox(height: 10),
                   Card(
@@ -323,9 +408,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                           const Divider(),
                           const SizedBox(height: 8),
                           _line('Ara toplam', formatPrice(summary.subtotal)),
-                          _line('Kargo', summary.shipping == 0 ? 'Ücretsiz' : formatPrice(summary.shipping)),
+                          if (_discount(summary) > 0)
+                            _line('İndirim (${_activeCoupon(summary)!.code})', '-${formatPrice(_discount(summary))}',
+                                color: AppColors.green),
+                          _line('Kargo', _shipping(summary) == 0 ? 'Ücretsiz' : formatPrice(_shipping(summary))),
                           const SizedBox(height: 4),
-                          _line('Ödenecek tutar', formatPrice(summary.total), bold: true),
+                          _line('Ödenecek tutar', formatPrice(_total(summary)), bold: true),
                         ],
                       ),
                     ),
@@ -372,20 +460,80 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                       ? const SizedBox(
                           width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
                       : const Icon(Icons.lock),
-                  label: Text(_processing ? 'Ödeme hazırlanıyor…' : 'Güvenli Ödeme · ${formatPrice(summary.total)}'),
+                  label: Text(_processing ? 'Ödeme hazırlanıyor…' : 'Güvenli Ödeme · ${formatPrice(_total(summary))}'),
                 ),
               ),
             ),
     );
   }
 
-  Widget _line(String label, String value, {bool bold = false}) => Padding(
+  Widget _line(String label, String value, {bool bold = false, Color? color}) => Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Row(children: [
           Expanded(
               child: Text(label,
-                  style: TextStyle(color: bold ? AppColors.navy : AppColors.muted, fontWeight: bold ? FontWeight.w800 : FontWeight.w500))),
-          Text(value, style: TextStyle(fontWeight: FontWeight.w800, fontSize: bold ? 17 : 14, color: AppColors.navy)),
+                  style: TextStyle(
+                      color: color ?? (bold ? AppColors.navy : AppColors.muted),
+                      fontWeight: bold ? FontWeight.w800 : FontWeight.w500))),
+          Text(value,
+              style: TextStyle(fontWeight: FontWeight.w800, fontSize: bold ? 17 : 14, color: color ?? AppColors.navy)),
         ]),
       );
+
+  Widget _couponSection(CartSummary summary) {
+    final applied = _activeCoupon(summary);
+    if (applied != null) {
+      return Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+        decoration: BoxDecoration(
+          color: AppColors.greenSoft,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: AppColors.green.withValues(alpha: 0.4)),
+        ),
+        child: Row(children: [
+          const Icon(Icons.local_offer, color: AppColors.green),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(applied.code, style: const TextStyle(fontWeight: FontWeight.w800, color: AppColors.green)),
+              Text(
+                applied.freeShipping
+                    ? 'Kargo ücretsiz'
+                    : '${applied.label} · ${formatPrice(_discount(summary))} kazanç',
+                style: const TextStyle(fontSize: 12.5, color: AppColors.navy),
+              ),
+            ]),
+          ),
+          TextButton(onPressed: _removeCoupon, child: const Text('Kaldır')),
+        ]),
+      );
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(
+          child: TextField(
+            controller: _couponCtrl,
+            textCapitalization: TextCapitalization.characters,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _applyCoupon(summary),
+            decoration: InputDecoration(
+              hintText: 'Kupon kodunuzu girin',
+              prefixIcon: const Icon(Icons.local_offer_outlined),
+              errorText: _couponError,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        SizedBox(
+          height: 52,
+          child: OutlinedButton(
+            onPressed: _couponBusy ? null : () => _applyCoupon(summary),
+            child: _couponBusy
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Text('Uygula'),
+          ),
+        ),
+      ]),
+    ]);
+  }
 }

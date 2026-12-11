@@ -14,6 +14,7 @@ class PaymentWebViewScreen extends StatefulWidget {
   final List<OrderItem> items;
   final String buyerName;
   final String address;
+  final String? couponCode;
 
   const PaymentWebViewScreen({
     super.key,
@@ -22,6 +23,7 @@ class PaymentWebViewScreen extends StatefulWidget {
     required this.items,
     required this.buyerName,
     required this.address,
+    this.couponCode,
   });
 
   @override
@@ -74,6 +76,7 @@ class _PaymentWebViewScreenState extends State<PaymentWebViewScreen> {
         items: widget.items,
         buyerName: widget.buyerName,
         address: widget.address,
+        couponCode: widget.couponCode,
       ),
     ));
   }
